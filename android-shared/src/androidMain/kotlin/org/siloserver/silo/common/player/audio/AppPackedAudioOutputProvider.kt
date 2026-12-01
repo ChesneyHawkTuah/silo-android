@@ -20,6 +20,7 @@ import androidx.media3.exoplayer.audio.AudioOutputProvider.OutputConfig
 import androidx.media3.exoplayer.audio.AudioTrackAudioOutput
 import androidx.media3.exoplayer.audio.ForwardingAudioOutputProvider
 import org.siloserver.silo.common.player.audio.iec61937.BurstBuffer
+import org.siloserver.silo.common.player.audio.iec61937.DtsPacker
 import org.siloserver.silo.common.player.audio.iec61937.Iec61937Carrier
 import org.siloserver.silo.common.player.audio.iec61937.Iec61937Exception
 import org.siloserver.silo.common.player.audio.iec61937.Iec61937Packer
@@ -58,13 +59,13 @@ internal object AppPackedStreams {
     /** Whether this build packs [kind]; if not, the provider leaves it to the platform. */
     fun canPack(kind: Kind): Boolean = when (kind) {
         Kind.TRUEHD -> true
-        Kind.DTS -> false
+        Kind.DTS -> true
     }
 
     /** A new packer for [kind] timed at [timingSampleRate], or null when [canPack] is false. */
     fun newPacker(kind: Kind, timingSampleRate: Int): Iec61937Packer? = when (kind) {
         Kind.TRUEHD -> TrueHdMatPacker()
-        Kind.DTS -> null
+        Kind.DTS -> DtsPacker(streamSampleRate = timingSampleRate)
     }
 
     /**

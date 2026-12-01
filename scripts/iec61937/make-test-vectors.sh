@@ -34,6 +34,28 @@ for name in truehd_48k truehd_96k truehd_44k1 truehd_48k_cut; do
   "${ffmpeg}" "${q[@]}" -i "${name}.thd" -c:a copy -f spdif "${name}.spdif"
 done
 
+# DTS core (type I) at 48 and 44.1 kHz; a full-rate 44.1 kHz stream whose
+# frames fill the repetition period exactly, so FFmpeg drops the preamble;
+# and the 48 kHz stream as little-endian words, which must frame exactly as
+# the big-endian one (no reference of its own).
+"${ffmpeg}" "${q[@]}" -f lavfi -i "$(tone 48000 0.12)" -af "${surround}" -c:a dca -b:a 768k -strict -2 dts_48k.dts
+"${ffmpeg}" "${q[@]}" -f lavfi -i "$(tone 44100 0.12)" -af "${surround}" -c:a dca -b:a 768k -strict -2 dts_44k1.dts
+"${ffmpeg}" "${q[@]}" -f lavfi -i "$(tone 44100 0.06)" -af "${surround}" -c:a dca -strict -2 dts_44k1_full.dts
+python3 -I "${here}/dts_edit.py" dts_48k.dts dts_48k_le.dts le
+for name in dts_48k dts_44k1 dts_44k1_full; do
+  "${ffmpeg}" "${q[@]}" -i "${name}.dts" -c:a copy -f spdif "${name}.spdif"
+done
+
+# DTS-HD (type IV): the cores with an extension substream after each frame,
+# at FFmpeg's -dtshd_rate for each core rate, and a 48 kHz stream whose fourth
+# frame overflows the burst so the core-only fallback starts.
+python3 -I "${here}/dts_edit.py" dts_48k.dts dtshd_48k.dts exss 3000
+python3 -I "${here}/dts_edit.py" dts_44k1.dts dtshd_44k1.dts exss 3000
+python3 -I "${here}/dts_edit.py" dts_48k.dts dtshd_48k_overflow.dts exss 3000 3 32000
+"${ffmpeg}" "${q[@]}" -i dtshd_48k.dts -c:a copy -f spdif -dtshd_rate 768000 dtshd_48k.spdif
+"${ffmpeg}" "${q[@]}" -i dtshd_44k1.dts -c:a copy -f spdif -dtshd_rate 705600 dtshd_44k1.spdif
+"${ffmpeg}" "${q[@]}" -i dtshd_48k_overflow.dts -c:a copy -f spdif -dtshd_rate 768000 dtshd_48k_overflow.spdif
+
 mkdir -p "${out}"
 for file in ./*.thd ./*.dts ./*.spdif; do
   [ -e "${file}" ] || continue
