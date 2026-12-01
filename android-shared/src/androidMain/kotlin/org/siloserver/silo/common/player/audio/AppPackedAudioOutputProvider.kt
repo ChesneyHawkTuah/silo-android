@@ -23,6 +23,7 @@ import org.siloserver.silo.common.player.audio.iec61937.BurstBuffer
 import org.siloserver.silo.common.player.audio.iec61937.Iec61937Carrier
 import org.siloserver.silo.common.player.audio.iec61937.Iec61937Exception
 import org.siloserver.silo.common.player.audio.iec61937.Iec61937Packer
+import org.siloserver.silo.common.player.audio.iec61937.TrueHdMatPacker
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -56,13 +57,13 @@ internal object AppPackedStreams {
 
     /** Whether this build packs [kind]; if not, the provider leaves it to the platform. */
     fun canPack(kind: Kind): Boolean = when (kind) {
-        Kind.TRUEHD -> false
+        Kind.TRUEHD -> true
         Kind.DTS -> false
     }
 
     /** A new packer for [kind] timed at [timingSampleRate], or null when [canPack] is false. */
     fun newPacker(kind: Kind, timingSampleRate: Int): Iec61937Packer? = when (kind) {
-        Kind.TRUEHD -> null
+        Kind.TRUEHD -> TrueHdMatPacker()
         Kind.DTS -> null
     }
 
