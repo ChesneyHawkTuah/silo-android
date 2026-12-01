@@ -161,6 +161,7 @@ class TvSettingsViewModel(
         val dvProfile7HDR10Fallback: Boolean = false,
         val forceHdrPassthrough: Boolean = false,
         val trueBlackBars: Boolean = false,
+        val appPackedAudioPassthrough: Boolean = false,
         val autoSkipCredits: Boolean = false,
         // Seconds to skip back on resume (0 = off); consecutive auto-advances
         // before the "Still watching?" prompt (0 = off).
@@ -492,6 +493,11 @@ class TvSettingsViewModel(
             }
         }
         viewModelScope.launch {
+            playerSettingsStore.appPackedAudioPassthroughFlow.collect { value ->
+                _uiState.update { it.copy(appPackedAudioPassthrough = value) }
+            }
+        }
+        viewModelScope.launch {
             playerSettingsStore.subtitleMatchesDeviceFlow.collect { value ->
                 _uiState.update { it.copy(subtitleMatchesDevice = value) }
             }
@@ -805,6 +811,10 @@ class TvSettingsViewModel(
 
     fun onTrueBlackBarsChanged(value: Boolean) {
         viewModelScope.launch { playerSettingsStore.setTrueBlackBars(value) }
+    }
+
+    fun onAppPackedAudioPassthroughChanged(value: Boolean) {
+        viewModelScope.launch { playerSettingsStore.setAppPackedAudioPassthrough(value) }
     }
 
     fun onIntroSkipModeChanged(value: IntroSkipMode) {
