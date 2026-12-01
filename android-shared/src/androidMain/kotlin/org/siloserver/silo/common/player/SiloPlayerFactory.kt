@@ -21,8 +21,11 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
@@ -44,6 +47,9 @@ import androidx.media3.extractor.ts.TsExtractor
 import org.siloserver.silo.network.httpOrigin
 import org.siloserver.silo.network.localroute.LocalRouteHeaders
 import org.siloserver.silo.network.localroute.LocalRoutes
+import org.siloserver.silo.common.player.audio.AppPackedAudioOutputProvider
+import org.siloserver.silo.common.player.audio.AppPackedPassthroughSwitch
+import org.siloserver.silo.common.player.audio.AppPackedStreams
 import org.siloserver.silo.common.player.audio.DelayAudioProcessor
 import org.siloserver.silo.common.player.audio.HdmiSinkDtsSupport
 import org.siloserver.silo.common.player.audio.PassthroughSuppressingAudioSink
@@ -114,6 +120,8 @@ class SiloPlayerFactory(
      * slow to send its first cue.
      */
     sidecarSubtitleHttpDataSourceFactory: HttpDataSource.Factory = httpDataSourceFactory,
+    /** Opt-in app-packed IEC 61937 passthrough for TrueHD and DTS (#823). */
+    private val appPackedPassthrough: AppPackedPassthroughSwitch = AppPackedPassthroughSwitch(),
 ) {
     val isTv: Boolean = TvModeDetector.isTv(context)
 
@@ -277,12 +285,27 @@ class SiloPlayerFactory(
         // across players because Koin gives us a single DelayAudioProcessor
         // instance; in practice SiloPlaybackService creates exactly
         // one ExoPlayer per process so there's no contention.
+        // Media3's own AudioTrack output, behind the app-packed one: with app
+        // packing off (the default) every format reaches it unchanged.
+        val platformAudioOutputs = AudioTrackAudioOutputProvider.Builder(context).build()
+        val defaultAudioSink = DefaultAudioSink.Builder(context)
+            .setAudioProcessorChain(
+                DefaultAudioSink.DefaultAudioProcessorChain(delayProcessor),
+            )
+            .setAudioOutputProvider(
+                AppPackedAudioOutputProvider(
+                    delegate = platformAudioOutputs,
+                    allows = { kind -> appPackedPassthrough.allowsPacking(dts = kind == AppPackedStreams.Kind.DTS) },
+                ),
+            )
+            .build()
         val audioSink: AudioSink = PassthroughSuppressingAudioSink(
-            DefaultAudioSink.Builder(context)
-                .setAudioProcessorChain(
-                    DefaultAudioSink.DefaultAudioProcessorChain(delayProcessor),
-                )
-                .build(),
+            // DefaultAudioSink reports route capabilities only when its output
+            // provider is Media3's own type; keep the IAMF decoder's view of
+            // the route as it was.
+            object : ForwardingAudioSink(defaultAudioSink) {
+                override fun getAudioCapabilities(): AudioCapabilities? = platformAudioOutputs.audioCapabilities
+            },
             forceDecode = { format ->
                 val decodeDtsWithFfmpeg = preferFfmpegAudio &&
                     HdmiSinkDtsSupport.shouldDecodeWithFfmpeg(context, format.sampleMimeType)
@@ -564,6 +587,7 @@ class SiloPlayerFactory(
                 preferredAudioLanguage = preferredAudioLanguage,
                 allowHdr = hdrEnabled,
                 decodedAudioForSpeed = decodedAudioForSpeed,
+                appPackedPassthrough = appPackedPassthrough.enabled,
             )
         } else {
             TrackSelectionPresets.buildPhoneParameters(
