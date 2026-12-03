@@ -27,6 +27,7 @@ import org.siloserver.silo.common.player.audio.iec61937.Iec61937Packer
 import org.siloserver.silo.common.player.audio.iec61937.TrueHdMatPacker
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * The streams app-packed passthrough can carry, and how each is timed and
@@ -128,6 +129,11 @@ internal object AppPackedStreams {
  * Deliberately not gated on the platform's capability answer for the IEC
  * 61937 carrier: a Fire TV Cube (3rd gen) says no to eight channels at
  * 192 kHz and plays it. The user's opt-in is the evidence.
+ *
+ * If a device then refuses to open the track, that kind of stream is
+ * reported unsupported from then on ([AppPackedFallback]) and the player is
+ * told to choose again, so it decodes the stream in the app instead of
+ * stopping with an error.
  */
 @UnstableApi
 internal class AppPackedAudioOutputProvider(
@@ -141,6 +147,9 @@ internal class AppPackedAudioOutputProvider(
 ) : ForwardingAudioOutputProvider(delegate) {
     @Volatile private var clock: Clock = Clock.DEFAULT
 
+    /** The sinks listening for format support changes, told when a kind falls back. */
+    private val listeners = CopyOnWriteArrayList<AudioOutputProvider.Listener>()
+
     /**
      * Output configs this provider made, so [getAudioOutput] knows them from
      * the delegate's. Keyed without the buffer size, which the sink may lower
@@ -152,7 +161,8 @@ internal class AppPackedAudioOutputProvider(
 
     private fun OutputConfig.key(): OutputConfig = buildUpon().setBufferSize(0).build()
 
-    private fun packedKind(formatConfig: FormatConfig): AppPackedStreams.Kind? {
+    /** The kind this provider would pack, before any fallback. */
+    private fun claimedKind(formatConfig: FormatConfig): AppPackedStreams.Kind? {
         // A tunneled track carries hardware A/V sync headers an IEC 61937
         // stream cannot take; the TV presets turn tunneling off while this is on.
         if (formatConfig.enableTunneling) return null
@@ -160,11 +170,43 @@ internal class AppPackedAudioOutputProvider(
         return kind.takeIf { AppPackedStreams.canPack(it) && allows(it) }
     }
 
+    private fun packedKind(formatConfig: FormatConfig): AppPackedStreams.Kind? =
+        claimedKind(formatConfig)?.takeUnless(AppPackedFallback::isDecodedInstead)
+
     override fun getFormatSupport(formatConfig: FormatConfig): FormatSupport {
-        if (packedKind(formatConfig) == null) return super.getFormatSupport(formatConfig)
+        val kind = claimedKind(formatConfig) ?: return super.getFormatSupport(formatConfig)
+        // Not the platform's answer: on a forced-surround Fire TV that would
+        // be "supported", and the HAL would convert the stream. Unsupported
+        // makes the player pick the app's own decoder.
+        if (AppPackedFallback.isDecodedInstead(kind)) return FormatSupport.UNSUPPORTED
         return FormatSupport.Builder()
             .setFormatSupportLevel(AudioOutputProvider.FORMAT_SUPPORTED_DIRECTLY)
             .build()
+    }
+
+    override fun addListener(listener: AudioOutputProvider.Listener) {
+        listeners += listener
+        super.addListener(listener)
+    }
+
+    override fun removeListener(listener: AudioOutputProvider.Listener) {
+        listeners -= listener
+        super.removeListener(listener)
+    }
+
+    /**
+     * Called on the playback thread when an IEC 61937 track for [kind] would
+     * not open: decode [kind] from now on and have the player choose again.
+     */
+    private fun fallBackToDecoding(kind: AppPackedStreams.Kind) {
+        if (AppPackedFallback.decodeInstead(kind)) {
+            Log.w(
+                APP_PACKED_PASSTHROUGH_LOG_TAG,
+                "IEC 61937 track would not open; decoding $kind in the app until Silo restarts " +
+                    "or Direct HD Audio Passthrough is switched off and on",
+            )
+        }
+        listeners.forEach { it.onFormatSupportChanged() }
     }
 
     override fun getOutputConfig(formatConfig: FormatConfig): OutputConfig {
@@ -201,12 +243,19 @@ internal class AppPackedAudioOutputProvider(
             ?: return super.getAudioOutput(config)
         val packer = AppPackedStreams.newPacker(kind, config.sampleRate)
             ?: throw AudioOutputProvider.InitializationException()
-        return AppPackedAudioOutput(
-            config = config,
-            packer = packer,
-            initialCarrier = AppPackedStreams.carrierOf(config.channelMask, carrierRateOf(config)),
-            clock = clock,
-        )
+        return try {
+            AppPackedAudioOutput(
+                config = config,
+                packer = packer,
+                initialCarrier = AppPackedStreams.carrierOf(config.channelMask, carrierRateOf(config)),
+                clock = clock,
+                onOpenFailed = { fallBackToDecoding(kind) },
+            )
+        } catch (e: AudioOutputProvider.InitializationException) {
+            // Opened up front (no session id to keep) and refused.
+            fallBackToDecoding(kind)
+            throw e
+        }
     }
 
     override fun setClock(clock: Clock) {
@@ -245,6 +294,8 @@ internal class AppPackedAudioOutput(
     initialCarrier: Iec61937Carrier,
     private val clock: Clock,
     private val audioTrackFactory: (OutputConfig, Iec61937Carrier, Int) -> AudioTrack = ::buildIec61937AudioTrack,
+    /** Told once, on the playback thread, when the IEC 61937 track would not open. */
+    private val onOpenFailed: () -> Unit = {},
 ) : AudioOutput {
     private var carrier: Iec61937Carrier = initialCarrier
 
@@ -270,6 +321,9 @@ internal class AppPackedAudioOutput(
     private var innerWrittenBytes = 0L
     private var stopped = false
     private var consecutiveDrops = 0
+
+    /** When the track would not open and the player was asked to decode instead. */
+    private var fallbackRequestedAtMs: Long? = null
     private var playing = false
     private var volume = 1f
     private var playerId: PlayerId? = null
@@ -296,7 +350,7 @@ internal class AppPackedAudioOutput(
 
     private fun writePending(presentationTimeUs: Long) {
         if (!pending.hasRemaining()) return
-        val track = inner ?: openInner()
+        val track = inner ?: openInner() ?: return
         val before = pending.position()
         // The inner output is PCM, so one "access unit" per call.
         track.write(pending, 1, presentationTimeUs)
@@ -342,12 +396,25 @@ internal class AppPackedAudioOutput(
         pending.flip()
     }
 
-    /** A failure to open is recoverable: the sink recreates the output. */
-    private fun openInner(): AudioTrackAudioOutput {
+    /**
+     * Null while waiting for the player to switch to the app's decoder after
+     * the track would not open: the output takes no data meanwhile, so
+     * nothing is lost and no error is shown. If the switch never comes,
+     * playback fails as it would have without the fallback.
+     */
+    private fun openInner(): AudioTrackAudioOutput? {
+        fallbackRequestedAtMs?.let { since ->
+            if (clock.elapsedRealtime() - since >= FALLBACK_TIMEOUT_MS) {
+                throw AudioOutput.WriteException(ERROR_OPEN_FAILED, /* isRecoverable= */ false)
+            }
+            return null
+        }
         val opened = try {
             buildInner(carrier, config.audioSessionId)
         } catch (e: AudioOutputProvider.InitializationException) {
-            throw AudioOutput.WriteException(ERROR_OPEN_FAILED, /* isRecoverable= */ true)
+            fallbackRequestedAtMs = clock.elapsedRealtime()
+            onOpenFailed()
+            return null
         }
         opened.addListener(logListener)
         listeners.forEach(opened::addListener)
@@ -389,6 +456,10 @@ internal class AppPackedAudioOutput(
             .setBufferSize(bufferSizeFor(carrier))
             .setAudioSessionId(sessionId)
             .build()
+        if (AppPackedFallback.forceOpenFailure) {
+            Log.w(APP_PACKED_PASSTHROUGH_LOG_TAG, "IEC 61937 AudioTrack for $carrier refused (forced over adb)")
+            throw AudioOutputProvider.InitializationException()
+        }
         val track = try {
             audioTrackFactory(innerConfig, carrier, sessionId)
         } catch (e: RuntimeException) {
@@ -562,6 +633,9 @@ internal class AppPackedAudioOutput(
 
         /** Not an AudioTrack error code: the IEC 61937 AudioTrack would not open. */
         const val ERROR_OPEN_FAILED = -61939
+
+        /** How long to wait for the player to switch to decoding before failing. */
+        private const val FALLBACK_TIMEOUT_MS = 3_000L
 
         private const val MAX_CONSECUTIVE_DROPS = 32
         private const val END_OF_STREAM_TOLERANCE_US = 1_000L

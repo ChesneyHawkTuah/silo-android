@@ -36,6 +36,8 @@ class AppPackedPassthroughSwitch(initial: Boolean = false) {
             enabled = value
             true
         }
+        // A device that refused the carrier gets a fresh try after a toggle.
+        if (changed) AppPackedFallback.clear()
         if (changed) listeners.forEach { it(value) }
     }
 
