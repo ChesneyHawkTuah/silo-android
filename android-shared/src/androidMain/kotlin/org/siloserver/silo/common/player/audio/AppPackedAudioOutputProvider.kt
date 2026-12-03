@@ -37,12 +37,27 @@ import java.nio.ByteOrder
 internal object AppPackedStreams {
     enum class Kind { TRUEHD, DTS }
 
-    private val TRUEHD_RATES = setOf(44_100, 48_000, 88_200, 96_000, 176_400, 192_000)
-    private val DTS_RATES = setOf(32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000)
+    /**
+     * The 48 kHz family only. The 44.1 kHz family (44.1, 88.2 and 176.4 kHz)
+     * would need a 176.4 kHz carrier that has not been validated on any
+     * device; film and TV soundtracks are 48 kHz-family in practice, and a
+     * declined stream falls back to in-app decoding rather than failing.
+     * The packers still frame 44.1 kHz streams byte for byte, so widening
+     * this later is a routing change only.
+     */
+    private val TRUEHD_RATES = setOf(48_000, 96_000, 192_000)
+    private val DTS_RATES = setOf(32_000, 48_000, 96_000, 192_000)
+
+    /** The one 8-channel carrier rate used; see [TRUEHD_RATES]. */
+    const val HIGH_BIT_RATE_CARRIER_HZ = 192_000
+
+    /** DTS-HD repetition rates by core rate, limited to the 48 kHz family. */
+    private val DTS_HD_RATES = mapOf(48_000 to DtsPacker.HD_RATES.getValue(48_000))
 
     /**
-     * Only what the packers can frame. DTS Express has no core and DTS:X
-     * (UHD) is a different bitstream, so both stay with the platform path.
+     * Only what the packers can frame and this build routes. DTS Express has
+     * no core and DTS:X (UHD) is a different bitstream, so both stay with the
+     * platform path.
      */
     fun kindOf(format: Format): Kind? = when (format.sampleMimeType) {
         MimeTypes.AUDIO_TRUEHD -> Kind.TRUEHD.takeIf { format.sampleRate in TRUEHD_RATES }
@@ -65,7 +80,7 @@ internal object AppPackedStreams {
     /** A new packer for [kind] timed at [timingSampleRate], or null when [canPack] is false. */
     fun newPacker(kind: Kind, timingSampleRate: Int): Iec61937Packer? = when (kind) {
         Kind.TRUEHD -> TrueHdMatPacker()
-        Kind.DTS -> DtsPacker(streamSampleRate = timingSampleRate)
+        Kind.DTS -> DtsPacker(streamSampleRate = timingSampleRate, hdRates = DTS_HD_RATES)
     }
 
     /**
@@ -77,7 +92,6 @@ internal object AppPackedStreams {
     fun timingSampleRate(kind: Kind, sampleRate: Int): Int = when (kind) {
         Kind.TRUEHD -> sampleRate
         Kind.DTS -> when (sampleRate) {
-            88_200, 176_400 -> 44_100
             96_000, 192_000 -> 48_000
             else -> sampleRate
         }
@@ -90,9 +104,9 @@ internal object AppPackedStreams {
      * guess is corrected before anything is written.
      */
     fun initialCarrier(kind: Kind, mimeType: String?, timingSampleRate: Int): Iec61937Carrier = when (kind) {
-        Kind.TRUEHD -> Iec61937Carrier.highBitRate(if (timingSampleRate % 44_100 == 0) 176_400 else 192_000)
-        Kind.DTS -> if (mimeType == MimeTypes.AUDIO_DTS_HD && timingSampleRate in setOf(44_100, 48_000)) {
-            Iec61937Carrier.highBitRate(timingSampleRate * 4)
+        Kind.TRUEHD -> Iec61937Carrier.highBitRate(HIGH_BIT_RATE_CARRIER_HZ)
+        Kind.DTS -> if (mimeType == MimeTypes.AUDIO_DTS_HD && timingSampleRate == 48_000) {
+            Iec61937Carrier.highBitRate(HIGH_BIT_RATE_CARRIER_HZ)
         } else {
             Iec61937Carrier.stereo(timingSampleRate)
         }
@@ -204,7 +218,7 @@ internal class AppPackedAudioOutputProvider(
         /** The carrier rate the config's channel mask implies for its timing rate. */
         fun carrierRateOf(config: OutputConfig): Int =
             if (Integer.bitCount(config.channelMask) == 8) {
-                if (config.sampleRate % 44_100 == 0) 176_400 else 192_000
+                AppPackedStreams.HIGH_BIT_RATE_CARRIER_HZ
             } else {
                 config.sampleRate
             }
