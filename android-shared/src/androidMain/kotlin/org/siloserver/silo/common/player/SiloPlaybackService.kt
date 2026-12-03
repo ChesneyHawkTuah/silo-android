@@ -3,6 +3,7 @@ package org.siloserver.silo.common.player
 import android.content.Intent
 import android.os.Bundle
 import android.view.KeyEvent
+import androidx.core.content.IntentCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
@@ -466,17 +467,20 @@ private object ModeSwitchMediaButtonCallback : MediaSession.Callback {
         controllerInfo: MediaSession.ControllerInfo,
         intent: Intent,
     ): Boolean {
-        @Suppress("DEPRECATION")
-        val key = intent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT) ?: return false
+        val key = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+            ?: return false
         if (!DisplayModeSwitchGuard.shouldIgnorePauseKey(key.keyCode, session.player.playWhenReady)) {
             return false
         }
-        android.util.Log.i(
-            DisplayModeSwitchGuard.LOG_TAG,
-            "Ignored media pause during display mode switch " +
-                "(session, key=${KeyEvent.keyCodeToString(key.keyCode)}, action=${key.action}, " +
-                "from=${controllerInfo.packageName})",
-        )
+        // One line per press: the release that follows is swallowed quietly.
+        if (key.action == KeyEvent.ACTION_DOWN) {
+            android.util.Log.i(
+                DisplayModeSwitchGuard.LOG_TAG,
+                "Ignored media pause during display mode switch " +
+                    "(session, key=${KeyEvent.keyCodeToString(key.keyCode)}, " +
+                    "from=${controllerInfo.packageName})",
+            )
+        }
         return true
     }
 }
