@@ -2,6 +2,7 @@ package org.siloserver.silo.common.player
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
@@ -201,6 +202,7 @@ class SiloPlaybackService : MediaSessionService() {
         ) { seekIntervalStore.state.value }
         mediaSession = MediaSession.Builder(this, sessionPlayer)
             .setBitmapLoader(bitmapLoader)
+            .setCallback(ModeSwitchMediaButtonCallback)
             .build()
 
         positionJob = scope.launch {
@@ -449,5 +451,32 @@ class SiloPlaybackService : MediaSessionService() {
         val count = playerInstanceCount.decrementAndGet()
         android.util.Log.i(TAG, "Playback player released; live instance count = $count")
         super.onDestroy()
+    }
+}
+
+/**
+ * Swallows a media-key pause that reaches the session while the HDMI link is
+ * settling after a display mode switch; see [DisplayModeSwitchGuard]. Every
+ * other media button falls through to Media3's own handling.
+ */
+@UnstableApi
+private object ModeSwitchMediaButtonCallback : MediaSession.Callback {
+    override fun onMediaButtonEvent(
+        session: MediaSession,
+        controllerInfo: MediaSession.ControllerInfo,
+        intent: Intent,
+    ): Boolean {
+        @Suppress("DEPRECATION")
+        val key = intent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT) ?: return false
+        if (!DisplayModeSwitchGuard.shouldIgnorePauseKey(key.keyCode, session.player.playWhenReady)) {
+            return false
+        }
+        android.util.Log.i(
+            DisplayModeSwitchGuard.LOG_TAG,
+            "Ignored media pause during display mode switch " +
+                "(session, key=${KeyEvent.keyCodeToString(key.keyCode)}, action=${key.action}, " +
+                "from=${controllerInfo.packageName})",
+        )
+        return true
     }
 }
