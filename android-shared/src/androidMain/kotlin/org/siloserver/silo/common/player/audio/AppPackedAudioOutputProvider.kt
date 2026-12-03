@@ -241,6 +241,9 @@ internal class AppPackedAudioOutputProvider(
         // one made here, so a config is packed only while packing is allowed.
         val kind = AppPackedStreams.kindOf(config.encoding)?.takeIf { ours && allows(it) }
             ?: return super.getAudioOutput(config)
+        // Already refused on this device: fail fast rather than open again
+        // when the sink retries with a smaller buffer before it reselects.
+        if (AppPackedFallback.isDecodedInstead(kind)) throw AudioOutputProvider.InitializationException()
         val packer = AppPackedStreams.newPacker(kind, config.sampleRate)
             ?: throw AudioOutputProvider.InitializationException()
         return try {

@@ -46,6 +46,10 @@ class AppPackedPassthroughSwitch(initial: Boolean = false) {
         listeners += listener
     }
 
+    fun removeListener(listener: (Boolean) -> Unit) {
+        listeners -= listener
+    }
+
     /**
      * The route verdict behind the capability claims, published by
      * [org.siloserver.silo.common.player.AudioCapabilityManager] each time it

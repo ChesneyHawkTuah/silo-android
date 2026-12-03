@@ -133,7 +133,7 @@ class DtsPacker(
             lengthCode = (payloadLength + 0x8 + 0xF and 0xF.inv()) - 0x8
             hdBuf.clear()
             hdBuf.write(DTSHD_START_CODE, 0, DTSHD_START_CODE.size)
-            hdBuf.write(byteArrayOf((pktSize ushr 8).toByte(), pktSize.toByte()), 0, 2)
+            hdBuf.writeBe16(pktSize)
             hdBuf.write(frame, offset, pktSize)
             payload = hdBuf.bytes
             payloadOffset = 0

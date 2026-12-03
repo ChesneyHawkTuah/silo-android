@@ -90,6 +90,13 @@ class BurstBuffer(initialCapacity: Int = 0) {
         size += 2
     }
 
+    internal fun writeBe16(value: Int) {
+        ensure(2)
+        bytes[size] = (value ushr 8).toByte()
+        bytes[size + 1] = value.toByte()
+        size += 2
+    }
+
     internal fun write(src: ByteArray, offset: Int, length: Int) {
         ensure(length)
         System.arraycopy(src, offset, bytes, size, length)

@@ -17,6 +17,7 @@ import org.siloserver.silo.common.player.audio.iec61937.Iec61937Carrier
 import org.siloserver.silo.common.player.audio.iec61937.Iec61937Packer
 import java.nio.ByteBuffer
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -73,6 +74,15 @@ class AppPackedFallbackTest {
         val switch = AppPackedPassthroughSwitch()
         switch.set(true)
         assertFalse(AppPackedFallback.isDecodedInstead(AppPackedStreams.Kind.DTS))
+    }
+
+    @Test
+    fun aRefusedKindFailsFastWhenTheSinkRetries() {
+        val provider = AppPackedAudioOutputProvider(PlatformProvider(), allows = { true })
+        val config = provider.getOutputConfig(trueHd())
+        AppPackedFallback.decodeInstead(AppPackedStreams.Kind.TRUEHD)
+        // No IEC track is built: the factory would fail the test if it were.
+        assertFailsWith<AudioOutputProvider.InitializationException> { provider.getAudioOutput(config) }
     }
 
     /** One burst per sample, so every write has something to send. */
