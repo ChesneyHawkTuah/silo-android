@@ -30,16 +30,15 @@ class DisplayModeSwitchGuardTest {
     }
 
     @Test
-    fun ignoresOnlyDedicatedHdmiPauseDuringActivePlayback() {
+    fun ignoresTheDedicatedPauseWhateverItsSourceButNeverAToggle() {
         DisplayModeSwitchGuard.markSwitched(nowMs = 10_000L)
 
         assertTrue(ignored(key()))
-        assertFalse(ignored(key(inputSource = InputDevice.SOURCE_DPAD)))
-        assertFalse(ignored(key(inputSource = InputDevice.SOURCE_KEYBOARD)))
-        assertFalse(ignored(key(inputSource = InputDevice.SOURCE_UNKNOWN)))
+        assertTrue(ignored(key(inputSource = InputDevice.SOURCE_KEYBOARD)))
+        assertTrue(ignored(key(inputSource = InputDevice.SOURCE_UNKNOWN)))
         assertFalse(ignored(key(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)))
         assertFalse(ignored(key(KeyEvent.KEYCODE_MEDIA_PLAY)))
-        assertFalse(DisplayModeSwitchGuard.shouldIgnorePauseKey(key(), isPlaying = false, nowMs = 10_500L))
+        assertFalse(DisplayModeSwitchGuard.shouldIgnorePauseKey(key(), playWhenReady = false, nowMs = 10_500L))
     }
 
     @Test
@@ -57,5 +56,5 @@ class DisplayModeSwitchGuardTest {
     ) = KeyEvent(KeyEvent.ACTION_DOWN, code).apply { source = inputSource }
 
     private fun ignored(event: KeyEvent, nowMs: Long = 10_500L) =
-        DisplayModeSwitchGuard.shouldIgnorePauseKey(event, isPlaying = true, nowMs = nowMs)
+        DisplayModeSwitchGuard.shouldIgnorePauseKey(event, playWhenReady = true, nowMs = nowMs)
 }

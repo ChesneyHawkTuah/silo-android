@@ -2,14 +2,15 @@ package org.siloserver.silo.common.player
 
 import android.os.SystemClock
 import android.util.Log
-import android.view.InputDevice
 import android.view.KeyEvent
 import org.siloserver.silo.common.BuildConfig
 
 /**
  * On a Fire TV Cube with an AV receiver, a Pause arrived about half a second
- * after switching display modes. Only suppress the dedicated HDMI Pause.
- * A remote's Play/Pause toggle and events without a known source pass through.
+ * after switching display modes. Only the dedicated Pause key is suppressed: a
+ * remote's Play/Pause toggle passes through. The key's input source is logged
+ * but not required, because requiring SOURCE_HDMI let every one of these
+ * pauses through on that device.
  */
 object DisplayModeSwitchGuard {
     private const val LOG_TAG = "SiloModeSwitchGuard"
@@ -38,10 +39,14 @@ object DisplayModeSwitchGuard {
         return nowMs - at in 0 until SETTLE_WINDOW_MS
     }
 
-    /** A controller package identifies the session route. Window events have none. */
+    /**
+     * [playWhenReady] rather than isPlaying: the same mode switch makes the
+     * player rebuffer, and a pause landing then still stops the start.
+     * A controller package identifies the session route. Window events have none.
+     */
     fun shouldIgnorePauseKey(
         event: KeyEvent,
-        isPlaying: Boolean,
+        playWhenReady: Boolean,
         controllerPackage: String? = null,
         nowMs: Long = SystemClock.elapsedRealtime(),
     ): Boolean {
@@ -50,8 +55,7 @@ object DisplayModeSwitchGuard {
         if (key != KeyEvent.KEYCODE_MEDIA_PAUSE && key != KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) return false
 
         val settling = isSettling(nowMs)
-        val ignore = settling && isPlaying && key == KeyEvent.KEYCODE_MEDIA_PAUSE &&
-            event.isFromSource(InputDevice.SOURCE_HDMI)
+        val ignore = settling && playWhenReady && key == KeyEvent.KEYCODE_MEDIA_PAUSE
 
         // Debug builds also record presses outside the window for remote comparisons.
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
@@ -61,10 +65,10 @@ object DisplayModeSwitchGuard {
                     LOG_TAG,
                     "$route, key=${KeyEvent.keyCodeToString(key)}, source=0x${event.source.toString(16)}, " +
                         "deviceId=${event.deviceId}, scanCode=${event.scanCode}, " +
-                        "settling=$settling, isPlaying=$isPlaying, ignored=$ignore",
+                        "settling=$settling, playWhenReady=$playWhenReady, ignored=$ignore",
                 )
             } else if (ignore) {
-                Log.i(LOG_TAG, "Ignored HDMI pause during display mode switch")
+                Log.i(LOG_TAG, "Ignored media pause during display mode switch, source=0x${event.source.toString(16)}")
             }
         }
         return ignore
