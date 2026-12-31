@@ -12,61 +12,95 @@ import java.util.concurrent.atomic.AtomicInteger
  * Dolby Vision RPU and HDR10+ dynamic metadata. The guard intentionally does
  * nothing for length-prefixed or malformed samples and preserves every SEI
  * payload that does not carry the standardized HDR10+ T.35 signature.
+ *
+ * This runs on the playback thread for every frame, and without tunneling that
+ * thread also paces the picture. So it reads only the NAL units in front of the
+ * first slice, where HDR10+ is carried, and moves the rest of the sample in bulk.
+ * HDR10+ that a faulty muxer put after a slice is left in place: finding it would
+ * mean reading the whole picture again.
  */
 internal object DolbyVisionHdr10PlusSanitizer {
     fun sanitize(data: ByteBuffer): Boolean {
-        if (!data.hasRemaining()) return false
-        when (stripStandaloneHdr10PlusSeiInPlace(data)) {
-            FastPathResult.CHANGED -> return true
-            FastPathResult.UNCHANGED -> return false
-            FastPathResult.NEEDS_GENERAL_PATH -> Unit
-        }
+        val edits = findHdr10PlusEdits(data)
+        if (edits.isEmpty()) return false
+
         val start = data.position()
-        val source = ByteArray(data.remaining())
-        data.duplicate().get(source)
-        val sanitized = sanitizeAnnexB(source) ?: return false
-        data.limit(data.capacity())
-        data.position(start)
-        data.put(sanitized)
-        data.limit(start + sanitized.size)
+        val limit = data.limit()
+        var writePosition = edits.first().from
+        for ((index, edit) in edits.withIndex()) {
+            for (byte in edit.replacement) data.put(writePosition++, byte)
+            val keepUntil = edits.getOrNull(index + 1)?.from ?: limit
+            writePosition = data.moveBytes(edit.to, keepUntil, writePosition)
+        }
+        data.limit(writePosition)
         data.position(start)
         return true
     }
 
-    /** Allocation-free path for the normal case where HDR10+ owns its SEI NAL. */
-    private fun stripStandaloneHdr10PlusSeiInPlace(data: ByteBuffer): FastPathResult {
-        val starts = findNalStarts(data)
-        if (starts.isEmpty() || starts.first().offset != data.position()) return FastPathResult.UNCHANGED
-        val removals = mutableListOf<IntRange>()
-        for (index in starts.indices) {
-            val nalStart = starts[index].offset + starts[index].length
-            val nalEnd = starts.getOrNull(index + 1)?.offset ?: data.limit()
-            if (nalStart + HEVC_NAL_HEADER_SIZE > nalEnd) continue
+    /** Walks the NAL units in front of the first slice. Empty when nothing has to change. */
+    private fun findHdr10PlusEdits(data: ByteBuffer): List<Edit> {
+        val limit = data.limit()
+        var offset = data.position()
+        var edits: MutableList<Edit>? = null
+        while (offset < limit) {
+            val startCodeLength = startCodeLengthAt(data, offset, limit)
+            if (startCodeLength == 0) break
+            val nalStart = offset + startCodeLength
+            val payloadStart = nalStart + HEVC_NAL_HEADER_SIZE
+            if (payloadStart > limit) break
             val nalType = (data.get(nalStart).toInt() ushr 1) and 0x3f
-            if (nalType !in SEI_NAL_TYPES) continue
-            when (classifySeiNal(data, nalStart + HEVC_NAL_HEADER_SIZE, nalEnd)) {
-                SeiClassification.HDR10_PLUS_ONLY -> removals += starts[index].offset until nalEnd
-                SeiClassification.NEEDS_GENERAL_PATH -> return FastPathResult.NEEDS_GENERAL_PATH
-                SeiClassification.UNRELATED -> Unit
+            if (nalType <= LAST_SLICE_NAL_TYPE) break
+            val nalEnd = nextStartCode(data, nalStart, limit)
+            if (nalType == PREFIX_SEI_NAL_TYPE && payloadStart <= nalEnd) {
+                val edit = when (classifySeiNal(data, payloadStart, nalEnd)) {
+                    SeiClassification.HDR10_PLUS_ONLY -> Edit(offset, nalEnd)
+                    SeiClassification.NEEDS_REWRITE -> rewriteSeiNal(data, offset, payloadStart, nalEnd)
+                    SeiClassification.UNRELATED -> null
+                }
+                if (edit != null) edits = (edits ?: mutableListOf()).apply { add(edit) }
             }
+            offset = nalEnd
         }
-        if (removals.isEmpty()) return FastPathResult.UNCHANGED
+        return edits.orEmpty()
+    }
 
-        val originalPosition = data.position()
-        var readPosition = originalPosition
-        var writePosition = originalPosition
-        for (range in removals) {
-            for (index in readPosition until range.first) {
-                data.put(writePosition++, data.get(index))
-            }
-            readPosition = range.last + 1
+    /** Drops only the HDR10+ message from a SEI NAL unit that carries others too. */
+    private fun rewriteSeiNal(data: ByteBuffer, nalOffset: Int, payloadStart: Int, nalEnd: Int): Edit? {
+        val payload = ByteArray(nalEnd - payloadStart)
+        data.duplicate().apply { position(payloadStart) }.get(payload)
+        val sanitized = sanitizeSeiRbsp(payload, 0, payload.size) ?: return null
+        if (sanitized.isEmpty()) return Edit(nalOffset, nalEnd)
+        val escaped = escapeRbsp(sanitized)
+        // The edit is made in place, so it must not run into bytes that are still to be moved.
+        return if (escaped.size <= payload.size) Edit(payloadStart, nalEnd, escaped) else null
+    }
+
+    /**
+     * Copies [from, to) down to [destination] and returns the position after it. The ranges can
+     * overlap: Android's bulk put is a memmove.
+     */
+    private fun ByteBuffer.moveBytes(from: Int, to: Int, destination: Int): Int {
+        if (from == to || from == destination) return destination + (to - from)
+        val source = duplicate().apply {
+            limit(to)
+            position(from)
         }
-        for (index in readPosition until data.limit()) {
-            data.put(writePosition++, data.get(index))
+        duplicate().apply { position(destination) }.put(source)
+        return destination + (to - from)
+    }
+
+    private fun startCodeLengthAt(data: ByteBuffer, index: Int, limit: Int): Int = when {
+        index + 2 >= limit || data.get(index) != 0.toByte() || data.get(index + 1) != 0.toByte() -> 0
+        data.get(index + 2) == 1.toByte() -> 3
+        index + 3 < limit && data.get(index + 2) == 0.toByte() && data.get(index + 3) == 1.toByte() -> 4
+        else -> 0
+    }
+
+    private fun nextStartCode(data: ByteBuffer, from: Int, limit: Int): Int {
+        for (index in from until limit) {
+            if (startCodeLengthAt(data, index, limit) != 0) return index
         }
-        data.limit(writePosition)
-        data.position(originalPosition)
-        return FastPathResult.CHANGED
+        return limit
     }
 
     private fun classifySeiNal(data: ByteBuffer, from: Int, to: Int): SeiClassification {
@@ -83,18 +117,18 @@ internal object DolbyVisionHdr10PlusSanitizer {
             } && (data.get(cursor + HDR10_PLUS_SIGNATURE.size).toInt() and 0xff) in 0..1
         if (!signatureMatches) {
             return if (containsHdr10PlusSignature(data, from, to)) {
-                SeiClassification.NEEDS_GENERAL_PATH
+                SeiClassification.NEEDS_REWRITE
             } else SeiClassification.UNRELATED
         }
 
         cursor = advanceRbspBytes(data, cursor, size.value, to)
-            ?: return SeiClassification.NEEDS_GENERAL_PATH
+            ?: return SeiClassification.NEEDS_REWRITE
         if (cursor >= to || (data.get(cursor).toInt() and 0xff) != 0x80) {
-            return SeiClassification.NEEDS_GENERAL_PATH
+            return SeiClassification.NEEDS_REWRITE
         }
         cursor++
         while (cursor < to && data.get(cursor) == 0.toByte()) cursor++
-        return if (cursor == to) SeiClassification.HDR10_PLUS_ONLY else SeiClassification.NEEDS_GENERAL_PATH
+        return if (cursor == to) SeiClassification.HDR10_PLUS_ONLY else SeiClassification.NEEDS_REWRITE
     }
 
     private fun advanceRbspBytes(data: ByteBuffer, start: Int, count: Int, limit: Int): Int? {
@@ -125,86 +159,6 @@ internal object DolbyVisionHdr10PlusSanitizer {
             ) return true
         }
         return false
-    }
-
-    /** Returns null when the sample is not confirmed Annex-B or is unchanged. */
-    fun sanitizeAnnexB(source: ByteArray): ByteArray? {
-        val starts = findNalStarts(source)
-        if (starts.isEmpty() || starts.first().offset != 0) return null
-
-        val output = ByteArrayOutputStream(source.size)
-        var changed = false
-        for (index in starts.indices) {
-            val nalStart = starts[index].offset + starts[index].length
-            val nalEnd = starts.getOrNull(index + 1)?.offset ?: source.size
-            if (nalStart + HEVC_NAL_HEADER_SIZE > nalEnd) {
-                output.write(source, starts[index].offset, nalEnd - starts[index].offset)
-                continue
-            }
-            val nalType = (source[nalStart].toInt() ushr 1) and 0x3f
-            val sanitizedRbsp = if (nalType in SEI_NAL_TYPES) {
-                sanitizeSeiRbsp(source, nalStart + HEVC_NAL_HEADER_SIZE, nalEnd)
-            } else null
-            if (sanitizedRbsp == null) {
-                output.write(source, starts[index].offset, nalEnd - starts[index].offset)
-                continue
-            }
-            changed = true
-            if (sanitizedRbsp.isEmpty()) continue
-            output.write(source, starts[index].offset, starts[index].length + HEVC_NAL_HEADER_SIZE)
-            val escaped = escapeRbsp(sanitizedRbsp)
-            output.write(escaped, 0, escaped.size)
-        }
-        return if (changed) output.toByteArray() else null
-    }
-
-    private fun findNalStarts(source: ByteArray): List<NalStart> {
-        val starts = mutableListOf<NalStart>()
-        var index = 0
-        while (index + 2 < source.size) {
-            if (source[index] == 0.toByte() && source[index + 1] == 0.toByte()) {
-                when {
-                    source[index + 2] == 1.toByte() -> {
-                        starts += NalStart(index, 3)
-                        index += 3
-                        continue
-                    }
-                    index + 3 < source.size &&
-                        source[index + 2] == 0.toByte() &&
-                        source[index + 3] == 1.toByte() -> {
-                        starts += NalStart(index, 4)
-                        index += 4
-                        continue
-                    }
-                }
-            }
-            index++
-        }
-        return starts
-    }
-
-    private fun findNalStarts(source: ByteBuffer): List<NalStart> {
-        val starts = mutableListOf<NalStart>()
-        var index = source.position()
-        while (index + 2 < source.limit()) {
-            if (source.get(index) == 0.toByte() && source.get(index + 1) == 0.toByte()) {
-                when {
-                    source.get(index + 2) == 1.toByte() -> {
-                        starts += NalStart(index, 3)
-                        index += 3
-                        continue
-                    }
-                    index + 3 < source.limit() && source.get(index + 2) == 0.toByte() &&
-                        source.get(index + 3) == 1.toByte() -> {
-                        starts += NalStart(index, 4)
-                        index += 4
-                        continue
-                    }
-                }
-            }
-            index++
-        }
-        return starts
     }
 
     /** Null means unchanged; an empty array means the SEI NAL has no messages left. */
@@ -295,14 +249,16 @@ internal object DolbyVisionHdr10PlusSanitizer {
         return ExtendedValue(value, cursor + 1)
     }
 
-    private data class NalStart(val offset: Int, val length: Int)
+    /** Bytes [from, to) of the sample give way to [replacement]. */
+    private class Edit(val from: Int, val to: Int, val replacement: ByteArray = NO_BYTES)
     private data class ExtendedValue(val value: Int, val next: Int)
-    private enum class FastPathResult { CHANGED, UNCHANGED, NEEDS_GENERAL_PATH }
-    private enum class SeiClassification { HDR10_PLUS_ONLY, UNRELATED, NEEDS_GENERAL_PATH }
+    private enum class SeiClassification { HDR10_PLUS_ONLY, UNRELATED, NEEDS_REWRITE }
 
     private const val HEVC_NAL_HEADER_SIZE = 2
+    private const val LAST_SLICE_NAL_TYPE = 31
     private const val USER_DATA_REGISTERED_ITU_T_T35 = 4
-    private val SEI_NAL_TYPES = setOf(39, 40)
+    private const val PREFIX_SEI_NAL_TYPE = 39
+    private val NO_BYTES = ByteArray(0)
     private val HDR10_PLUS_SIGNATURE = byteArrayOf(
         0xB5.toByte(), // ITU-T country code: United States
         0x00,
